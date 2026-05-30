@@ -18,7 +18,7 @@ It is important to not that the maximum size of any subgroupe is limited by $2^{
 In the tutorial they don't explain how they get the constraint polynomials, they just say that they are derived from the execution trace polys.
 Here are how I derived them:
 
-1. For the fib relation constrain we define the polynomial $p_0(X) = d_1(X) + d_2(X) - d_3(X)$, where $d_i(X)$ is the interpolation polynomial of the data trace column $i$.
+1. For the fib relation constrain we define the polynomial $p_0(X) = (c_1(X) + c_2(X))(d_1(X) + d_2(X) - d_3(X))$, where $d_i(X)$ is the interpolation polynomial of the data trace column $i$.
 
 2. for the data 1 initialization constrain we define the polynomial $p_1(X) = c_1(X)·(d_1(X) - input1)$, where $c_1(X)$ is the interpolation polynomial of the control column 1 (the initialization column) and $input1$ is the value of the first element in the data 1 trace column.
 
@@ -37,3 +37,8 @@ To use only one query to verify the relation $V(X)=C(X)/Z(X)$ we need to use the
 Now the verifier can't verify this relation directly because they don't have the polynomials and the committed polynomials are only evaluated at the extended evaluation domain, so we need to go back to our evaluation domain and verify that the evaluated polynomials at at the point $z$ are valid.
 
 We do this by defining the DEEP polynomials using the ACTUALLY committed polynomials as shown in the tutorial, and if these polynomials are valid then we can be sure that the evaluated polynomials at the point $z$ are also valid.
+
+## FRI Folding
+
+In my case I already followed the [STARK-Ware START-101 tutorial](https://github.com/FaresMezenner/STARK-101/) to build a STARK using FRI from scracth so there is nothing that I couldn't understand here.
+I advice you to check it out if you want to understand how FRI works in details.

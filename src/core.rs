@@ -1,14 +1,18 @@
 use ark_bn254::Fr;
-use ark_ff::{BigInteger, Field, PrimeField};
-use ark_poly::{DenseUVPolynomial, GeneralEvaluationDomain, univariate::DensePolynomial};
+use ark_ff::{BigInteger, Field, One, PrimeField, Zero};
+use ark_poly::{
+    DenseUVPolynomial, EvaluationDomain, GeneralEvaluationDomain, univariate::DensePolynomial,
+};
 use sha2::{Digest, Sha256};
 
 pub struct PublicValues {
     pub domain: GeneralEvaluationDomain<Fr>,
     pub extended_domain: GeneralEvaluationDomain<Fr>,
     pub shift: Fr,
-    pub blowup_factor: usize,
     pub num_queries: usize,
+    pub input1: Fr,
+    pub input2: Fr,
+    pub output: Fr,
 }
 
 pub fn next_power_of_two(n: usize) -> usize {
@@ -115,4 +119,25 @@ pub fn integer_from_hash(hash: &[u8], modulus: usize) -> usize {
         result = (result.wrapping_mul(256).wrapping_add(*byte as usize)) % modulus;
     }
     result
+}
+
+pub fn sample_deep_point(public_values: &PublicValues, seed: &[u8]) -> Fr {
+    let mut z = random_fr_from_hash(&seed);
+
+    let shift = public_values.shift;
+    let shift_inv = shift.inverse().unwrap();
+
+    // ensure that z is not in the extended domain
+    loop {
+        if !public_values
+            .extended_domain
+            .evaluate_vanishing_polynomial(z * shift_inv)
+            .is_zero()
+        {
+            break;
+        }
+        z += Fr::one();
+    }
+
+    z
 }

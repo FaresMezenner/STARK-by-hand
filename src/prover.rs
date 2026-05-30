@@ -6,8 +6,9 @@ use ark_poly::{DenseUVPolynomial, EvaluationDomain, GeneralEvaluationDomain, Pol
 use rand::thread_rng;
 
 use crate::core::{
-    PublicValues, compute_merkle_root, extract_path_from_merkle_tree, fr_to_bytes,
+    PublicValues, compute_merkle_root, extract_path_from_merkle_tree, fr_to_bytes, hash_leaf,
     integer_from_hash, interpolate_line_from_two_points, next_power_of_two, random_fr_from_hash,
+    sample_deep_point,
 };
 
 pub struct ProverExecutionTrace {
@@ -102,7 +103,6 @@ pub struct QueryOpenings {
     pub validity_opening: QueryOpening,
     pub initial_fri_opening: FRIQueryOpening,
     pub fri_openings: Vec<FRIQueryOpening>,
-    pub final_fri_layer: Fr,
 }
 
 pub struct PolynomialsCommitments {
@@ -119,6 +119,8 @@ pub struct Proof {
     pub polynomials_commitments: PolynomialsCommitments,
     pub fri_initial_poly_commitment: [u8; 32],
     pub fri_layers_commitments: Vec<[u8; 32]>,
+    pub fri_final_layer_commitment: [u8; 32],
+
     pub deep_values: DEEPValues,
     pub queries_openings: Vec<QueryOpenings>,
 }
@@ -349,7 +351,8 @@ pub fn treat_constraints(
     let transition_poly = &polynomials.transition_poly;
     let termination_poly = &polynomials.termination_poly;
 
-    let is_fib_relation_valid = data1_poly + data2_poly - data3_poly;
+    let is_fib_relation_valid =
+        (initialization_poly + transition_poly) * (data1_poly + data2_poly - data3_poly);
     let is_column1_initialization_valid = initialization_poly
         * (data1_poly - DensePolynomial::from_coefficients_vec(vec![trace.input1]));
     let is_column2_initialization_valid = initialization_poly
@@ -432,8 +435,13 @@ pub fn treat_validity_polynomial(
     trees.validity_tree = Some(validity_tree);
 }
 
-pub fn sample_deep_point(public_values: &PublicValues, trees: &MerkeTrees) -> Fr {
-    let seed = [
+pub fn generate_deep_values(
+    polynomials: &Polynomials,
+    trees: &MerkeTrees,
+    public_values: &PublicValues,
+    trace: &mut ProverExecutionTrace,
+) -> (DEEPValues, DEEPPolynomials) {
+    let z_seed = [
         trees.data1_tree.last().unwrap()[0],
         trees.data2_tree.last().unwrap()[0],
         trees.data3_tree.last().unwrap()[0],
@@ -448,34 +456,7 @@ pub fn sample_deep_point(public_values: &PublicValues, trees: &MerkeTrees) -> Fr
             .unwrap()[0],
     ]
     .concat();
-
-    let mut z = random_fr_from_hash(&seed);
-
-    let shift = public_values.shift;
-    let shift_inv = shift.inverse().unwrap();
-
-    // ensure that z is not in the extended domain
-    loop {
-        if !public_values
-            .extended_domain
-            .evaluate_vanishing_polynomial(z * shift_inv)
-            .is_zero()
-        {
-            break;
-        }
-        z += Fr::one();
-    }
-
-    z
-}
-
-pub fn generate_deep_values(
-    polynomials: &Polynomials,
-    trees: &MerkeTrees,
-    public_values: &PublicValues,
-    trace: &mut ProverExecutionTrace,
-) -> (DEEPValues, DEEPPolynomials) {
-    let z = sample_deep_point(public_values, trees);
+    let z = sample_deep_point(public_values, &z_seed);
 
     let domain = &public_values.domain;
     let generator = domain.group_gen();
@@ -577,7 +558,9 @@ pub fn initial_fri_calculation(
             ),
             fr_to_bytes(&deep_values.data1_at_z),
             fr_to_bytes(&deep_values.data2_at_z),
+            fr_to_bytes(&deep_values.data2_tap_at_z),
             fr_to_bytes(&deep_values.data3_at_z),
+            fr_to_bytes(&deep_values.data3_tap_at_z),
             fr_to_bytes(&deep_values.initialization_at_z),
             fr_to_bytes(&deep_values.transition_at_z),
             fr_to_bytes(&deep_values.termination_at_z),
@@ -632,7 +615,7 @@ fn calculate_fri_layers(
     public_values: &PublicValues,
     trace: &ProverExecutionTrace,
     polynomials_evaluations: &mut EvaluatedPolynomials,
-) {
+) -> [u8; 32] {
     let extended_domain = &public_values.extended_domain;
     let mut next_evals = evaluate_on_shifted_extended_domain(
         &initial_fri_poly.coeffs,
@@ -670,21 +653,26 @@ fn calculate_fri_layers(
             .unwrap()[0],
     ]);
     let mut fri_layer_trees = Vec::new();
+    let final_fri_layer_commitment: [u8; 32];
     loop {
         let beta = random_fr_from_hash(&beta_seed.concat());
         (next_evals, next_domain) = calculate_fri_layer(&next_evals, beta, &next_domain);
-        let fri_layer_tree = compute_merkle_root(&next_evals).0;
-        beta_seed.push(fri_layer_tree.last().unwrap()[0]);
-        fri_layer_trees.push(fri_layer_tree);
-        polynomials_evaluations
-            .fri_layers_evals
-            .push(next_evals.clone());
+
         if next_evals.len() == 1 {
+            final_fri_layer_commitment = hash_leaf(&next_evals[0]);
             break;
+        } else {
+            let fri_layer_tree = compute_merkle_root(&next_evals).0;
+            beta_seed.push(fri_layer_tree.last().unwrap()[0]);
+            fri_layer_trees.push(fri_layer_tree);
+            polynomials_evaluations
+                .fri_layers_evals
+                .push(next_evals.clone());
         }
     }
 
     trees.fri_layers_trees = Some(fri_layer_trees);
+    final_fri_layer_commitment
 }
 
 fn calculate_query_openings(
@@ -761,17 +749,12 @@ fn calculate_query_openings(
     let mut previous_layer_domain_size = extended_domain.size();
     let mut previous_layer_query_index = query_index;
     let mut previous_layer_query = query;
-    let mut fri_openings = Vec::new();
-    let mut final_fri_layer = Fr::zero();
+    let mut fri_openings: Vec<FRIQueryOpening> = Vec::new();
     for (current_layer_evals, current_layer_tree) in evaluated_polynomials
         .fri_layers_evals
         .iter()
         .zip(trees.fri_layers_trees.as_ref().unwrap().iter())
     {
-        if current_layer_evals.len() == 1 {
-            final_fri_layer = current_layer_evals[0];
-            break;
-        }
         let current_layer_query = previous_layer_query * previous_layer_query;
         let current_layer_domain_size = previous_layer_domain_size / 2;
         let current_layer_query_index = previous_layer_query_index % current_layer_domain_size;
@@ -803,6 +786,10 @@ fn calculate_query_openings(
         previous_layer_query = current_layer_query;
         previous_layer_query_index = current_layer_query_index;
         previous_layer_domain_size = current_layer_domain_size;
+
+        if current_layer_evals.len() == 1 {
+            break;
+        }
     }
 
     QueryOpenings {
@@ -815,7 +802,6 @@ fn calculate_query_openings(
         validity_opening,
         initial_fri_opening,
         fri_openings,
-        final_fri_layer,
     }
 }
 
@@ -834,8 +820,10 @@ pub fn generate_proof(
         domain,
         extended_domain,
         shift: domain.group_gen(),
-        blowup_factor,
         num_queries,
+        input1,
+        input2,
+        output: execution_trace.output,
     };
     let mut trace_polynomials = generate_trace_polynomials(&execution_trace, &public_values);
     let mut evaluated_polynomials = evaluate_trace_polynomials(&trace_polynomials, &public_values);
@@ -882,7 +870,7 @@ pub fn generate_proof(
         &deep_values,
     );
 
-    calculate_fri_layers(
+    let final_fri_layer_commitment = calculate_fri_layers(
         trace_polynomials.fri_initial_poly.as_ref().unwrap(),
         &mut trees,
         &public_values,
@@ -947,6 +935,7 @@ pub fn generate_proof(
                 .iter()
                 .map(|layer| layer.last().unwrap()[0])
                 .collect(),
+            fri_final_layer_commitment: final_fri_layer_commitment,
         },
         public_values,
     )
