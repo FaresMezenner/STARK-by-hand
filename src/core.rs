@@ -7,6 +7,8 @@ pub struct PublicValues {
     pub domain: GeneralEvaluationDomain<Fr>,
     pub extended_domain: GeneralEvaluationDomain<Fr>,
     pub shift: Fr,
+    pub blowup_factor: usize,
+    pub num_queries: usize,
 }
 
 pub fn next_power_of_two(n: usize) -> usize {
@@ -82,4 +84,35 @@ pub fn interpolate_line_from_two_points(x0: Fr, y0: Fr, x1: Fr, y1: Fr) -> Dense
     let intercept = y0 - slope * x0;
 
     DensePolynomial::from_coefficients_vec(vec![intercept, slope])
+}
+
+pub fn extract_path_from_merkle_tree(
+    index: &usize,
+    merkle_tree: &[Vec<[u8; 32]>],
+) -> Vec<[u8; 32]> {
+    let mut path = Vec::with_capacity(merkle_tree.len());
+    let mut current_index = index.clone();
+    for level in merkle_tree.iter().take(merkle_tree.len().saturating_sub(1)) {
+        // push the sibling of the current node, since the verifier will need the siblings to recalculate the root
+        let sibling_index = if current_index % 2 == 0 {
+            current_index + 1
+        } else {
+            current_index - 1
+        };
+        path.push(level[sibling_index]);
+
+        current_index /= 2;
+    }
+    path
+}
+
+pub fn integer_from_hash(hash: &[u8], modulus: usize) -> usize {
+    if modulus == 0 {
+        return 0;
+    }
+    let mut result: usize = 0;
+    for byte in hash {
+        result = (result.wrapping_mul(256).wrapping_add(*byte as usize)) % modulus;
+    }
+    result
 }
